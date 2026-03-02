@@ -1191,6 +1191,7 @@ impl SessionInner {
         let webrtcbin = self.webrtcbin();
 
         let request_src_pads = element.src_pads().clone();
+        let mut matched_pad_indices: HashSet<usize> = HashSet::new();
 
         for (i, media) in sdp.medias().enumerate() {
             if media.attributes().any(|attr| attr.key() == "inactive") {
@@ -1200,21 +1201,26 @@ impl SessionInner {
                     "Skipping inactive media: {i} in the remote description"
                 );
 
-                if i < request_src_pads.len() {
+                let stream_id = self.get_stream_id(None, Some(i as u32)).unwrap();
+                if let Some((pad_idx, pad)) =
+                    request_src_pads.iter().enumerate().find(|(idx, pad)| {
+                        !matched_pad_indices.contains(idx)
+                            && pad
+                                .downcast_ref::<WebRTCSrcPad>()
+                                .map(|ws_pad| ws_pad.imp().stream_id())
+                                .is_some_and(|sid| sid == stream_id)
+                    })
+                {
+                    matched_pad_indices.insert(pad_idx);
                     gst::info!(
                         CAT,
                         obj = element,
-                        "Sending EOS on pad {}",
-                        request_src_pads[i].name()
+                        "Sending EOS on pad {} for inactive media {i}",
+                        pad.name()
                     );
 
-                    if !request_src_pads[i].push_event(gst::event::Eos::new()) {
-                        gst::error!(
-                            CAT,
-                            obj = element,
-                            "Failed to push EOS on {}",
-                            request_src_pads[i].name()
-                        );
+                    if !pad.push_event(gst::event::Eos::new()) {
+                        gst::error!(CAT, obj = element, "Failed to push EOS on {}", pad.name());
                     }
                 }
                 continue;
@@ -1298,18 +1304,33 @@ impl SessionInner {
                         .unwrap_or("none")
                 });
 
-                // Use the src pad having the same index as this media and if the caps of the src
-                // pad are a subset of the media caps, then set the stream id to the pad
-                // and use that pad, otherwise set the media transceiver direction to
-                // inactive and send EOS on the pad.
-                //
-                // This implementation follows the same codec order in the media and src
-                // pads much like how webrtcsink does currently.
+                // Search unmatched src pads for one matching this media type.
+                // If found and downstream caps are compatible, set the stream id
+                // on the pad and register it as pending. Otherwise, try to create
+                // a new sometimes-pad for this media.
 
-                if i < request_src_pads.len() && request_src_pads[i].name().contains(media_name) {
-                    let mut peer_caps = request_src_pads[i].peer_query_caps(None);
+                let matched_pad = request_src_pads
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, pad)| {
+                        if matched_pad_indices.contains(idx) {
+                            return false;
+                        }
+                        pad.downcast_ref::<WebRTCSrcPad>()
+                            .and_then(|ws_pad| ws_pad.imp().try_stream_id())
+                            .map_or_else(|| pad.name().contains(media_name), |sid| sid == stream_id)
+                    })
+                    .map(|(idx, pad)| (idx, pad.clone()));
+
+                if let Some((pad_idx, ref matched_request_pad)) = matched_pad {
+                    let mut peer_caps = matched_request_pad.peer_query_caps(None);
 
                     if peer_caps.is_any() {
+                        let ws_pad = matched_request_pad.downcast_ref::<WebRTCSrcPad>().unwrap();
+                        ws_pad.imp().set_stream_id(&stream_id);
+                        self.pending_srcpads
+                            .insert(stream_id.clone(), (ws_pad.clone(), caps.to_owned()));
+                        matched_pad_indices.insert(pad_idx);
                         matching_pad_found = true;
                     } else {
                         peer_caps.fixate();
@@ -1319,7 +1340,7 @@ impl SessionInner {
                                     CAT,
                                     obj = element,
                                     "Comparing media caps: {c:#?} with peer caps: {peer_caps:#?} for pad {}",
-                                    request_src_pads[i].name()
+                                    matched_request_pad.name()
                                 );
 
                                 let codec_name = c.get::<&str>("encoding-name").unwrap();
@@ -1352,12 +1373,11 @@ impl SessionInner {
                                         CAT,
                                         obj = element,
                                         "Using media: {media:#?} for pad {} with peer caps: {peer_caps:#?}",
-                                        request_src_pads[i].name()
+                                        matched_request_pad.name()
                                     );
 
-                                    // use this pad to for this media, so set the media stream id to the pad
                                     let ws_pad =
-                                        request_src_pads[i].downcast_ref::<WebRTCSrcPad>().unwrap();
+                                        matched_request_pad.downcast_ref::<WebRTCSrcPad>().unwrap();
 
                                     ws_pad.imp().set_stream_id(&stream_id);
 
@@ -1366,6 +1386,7 @@ impl SessionInner {
                                         (ws_pad.clone(), caps.to_owned()),
                                     );
 
+                                    matched_pad_indices.insert(pad_idx);
                                     matching_pad_found = true;
                                     break;
                                 }
@@ -1374,20 +1395,15 @@ impl SessionInner {
                     }
                 }
 
-                // use the transceiver in the answer either
-                //   - if there are request pads and found a matching src pad
-                //   with the media, or
-                //
-                //   - if there are no request pads created and succesfully created a sometimes
-                //   pad
-                //
-                // else mark the transceiver as inactive
-                //
-                if !request_src_pads.is_empty()
-                    || element
+                // If no existing pad matched, create a new sometimes-pad for this
+                // media. This handles renegotiation where the remote adds new streams.
+                if !matching_pad_found {
+                    matching_pad_found = element
                         .imp()
-                        .create_and_probe_src_pad(&caps, &stream_id, self)
-                {
+                        .create_and_probe_src_pad(&caps, &stream_id, self);
+                }
+
+                if matching_pad_found {
                     if desc_type == gst_webrtc::WebRTCSDPType::Offer {
                         gst::info!(
                             CAT,
@@ -1421,37 +1437,9 @@ impl SessionInner {
                             &[&gst_webrtc::WebRTCRTPTransceiverDirection::Recvonly, &caps])
                         });
 
-                        if !request_src_pads.is_empty() && !matching_pad_found {
-                            gst::warning!(
-                                CAT,
-                                obj = element,
-                                "Setting transceiver for media {i} as inactive, no matching pad found",
-                            );
-                            transceiver
-                                .set_direction(gst_webrtc::WebRTCRTPTransceiverDirection::Inactive);
-
-                            if i < request_src_pads.len() {
-                                gst::info!(
-                                    CAT,
-                                    obj = element,
-                                    "Sending EOS on pad {}",
-                                    request_src_pads[i].name()
-                                );
-
-                                if !request_src_pads[i].push_event(gst::event::Eos::new()) {
-                                    gst::error!(
-                                        CAT,
-                                        obj = element,
-                                        "Failed to push EOS on {}",
-                                        request_src_pads[i].name()
-                                    );
-                                }
-                            }
-                        } else {
-                            transceiver.set_property("do_nack", do_retransmission);
-                            transceiver.set_property("fec-type", gst_webrtc::WebRTCFECType::UlpRed);
-                            transceiver.set_property("codec-preferences", caps);
-                        }
+                        transceiver.set_property("do_nack", do_retransmission);
+                        transceiver.set_property("fec-type", gst_webrtc::WebRTCFECType::UlpRed);
+                        transceiver.set_property("codec-preferences", caps);
                     } else {
                         // SDP type is answer,
                         // so the transceiver must have already been created while sending offer
